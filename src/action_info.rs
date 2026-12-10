@@ -75,15 +75,36 @@ pub(crate) async fn monitor_operations(
     ))
 }
 
+/// The suffix NativeLink gives the persistent index that replaces a temporary
+/// one when `migrate_temporary_indexes` is set on its Redis store.
+const MIGRATED_INDEX_SUFFIX: &str = "_p";
+
+/// Pick the scheduler's state index from the list of indexes.  While NativeLink
+/// migrates a temporary index to a persistent one both exist, and the old one
+/// is about to be removed, so prefer the replacement.
+fn pick_index(index_list: Vec<String>) -> Option<String> {
+    let prefix = format!("{AWAITED_ACTION_PREFIX}_state_sort_key");
+    let mut candidates: Vec<String> = index_list
+        .into_iter()
+        .filter(|index| index.starts_with(&prefix))
+        .collect();
+    // Sort so that the choice doesn't depend on the order Redis lists them in.
+    candidates.sort();
+    let migrated = candidates
+        .iter()
+        .position(|index| index.ends_with(MIGRATED_INDEX_SUFFIX));
+    match migrated {
+        Some(position) => Some(candidates.swap_remove(position)),
+        None => candidates.into_iter().next(),
+    }
+}
+
 async fn find_index(client: &Client) -> Result<String, Error> {
     let index_list: Vec<String> = client.ft_list().await?;
-    index_list
-        .into_iter()
-        .find(|index| index.starts_with(&format!("{AWAITED_ACTION_PREFIX}_state_sort_key")))
-        .ok_or(Error::new(
-            fred::error::ErrorKind::InvalidCommand,
-            "No index found",
-        ))
+    pick_index(index_list).ok_or(Error::new(
+        fred::error::ErrorKind::InvalidCommand,
+        "No index found",
+    ))
 }
 
 fn monitor_changes(
@@ -389,7 +410,7 @@ fn operation_manager(
     redis_client: Pool,
     mut operation_channel: Receiver<OperationId>,
     group_by: Vec<PropertyName>,
-    index_name: String,
+    mut index_name: String,
 ) -> Receiver<(PropertySet, QueueInfo)> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let group_by = HashSet::from_iter(group_by);
@@ -426,6 +447,19 @@ fn operation_manager(
                     operation_update = None;
                     if refresh_operations {
                         refresh_operations = false;
+                        // The index can be replaced while we run, so look it up
+                        // again, keeping the last one if that fails.
+                        match find_index(redis_client.next()).await {
+                            Ok(found) => {
+                                if found != index_name {
+                                    tracing::info!(old = %index_name, new = %found, "Scheduler index changed");
+                                    index_name = found;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(err = ?err, index = %index_name, "Unable to look up the scheduler index, keeping the last one");
+                            }
+                        }
                         // Re-populate with all operations.
                         let new_active_operations = list_operations(&redis_client, &group_by, &index_name).await;
                         for (properties, queued) in &new_active_operations {
@@ -475,4 +509,35 @@ fn operation_manager(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_index;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn picks_the_state_index() {
+        let found = pick_index(names(&["other_idx", "aa__state_sort_key_ABC"]));
+        assert_eq!(found.as_deref(), Some("aa__state_sort_key_ABC"));
+    }
+
+    #[test]
+    fn prefers_the_migrated_index() {
+        for list in [
+            ["aa__state_sort_key_ABC", "aa__state_sort_key_ABC_p"],
+            ["aa__state_sort_key_ABC_p", "aa__state_sort_key_ABC"],
+        ] {
+            let found = pick_index(names(&list));
+            assert_eq!(found.as_deref(), Some("aa__state_sort_key_ABC_p"));
+        }
+    }
+
+    #[test]
+    fn no_index() {
+        assert_eq!(pick_index(names(&["other_idx"])), None);
+    }
 }
