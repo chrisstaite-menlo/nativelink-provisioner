@@ -28,8 +28,19 @@ type OperationId = String;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct QueueInfo {
+    /// The (CPU weighted) number of operations waiting to be run.
     pub size: OperationCount,
+    /// The (CPU weighted) number of operations currently executing.
+    pub running: OperationCount,
+    /// The largest CPU request of a waiting operation.
     pub max_cpu: CpuCount,
+}
+
+impl QueueInfo {
+    /// The work that wants a worker, whether it is running or waiting.
+    pub fn demand(&self) -> OperationCount {
+        self.size + self.running
+    }
 }
 
 /// The name of the field in the Redis hash that stores the data.
@@ -170,7 +181,14 @@ fn monitor_changes(
     rx
 }
 
-type QueuedOperations = HashMap<OperationId, CpuCount>;
+#[derive(Clone, Copy)]
+struct TrackedOperation {
+    cpu_count: CpuCount,
+    running: bool,
+}
+
+/// The operations which are either waiting for, or running on, a worker.
+type QueuedOperations = HashMap<OperationId, TrackedOperation>;
 type ActiveOperations = HashMap<PropertySet, QueuedOperations>;
 
 #[derive(Deserialize)]
@@ -302,7 +320,7 @@ async fn list_operations(
     let Ok(mut data): Result<RedisCursorData, _> = client
         .ft_aggregate(
             index_name,
-            "@state:{ queued }",
+            "@state:{ queued | executing }",
             FtAggregateOptions {
                 load: Some(Load::Some(vec![SearchField {
                     identifier: DATA_FIELD_NAME.into(),
@@ -335,11 +353,15 @@ async fn list_operations(
                     }
                 };
                 let cpu_count = get_cpu_count(&redis_operation.action_info.platform_properties);
+                let running = matches!(redis_operation.state.stage, ActionStage::Executing);
                 let properties =
                     filter_properties(group_by, redis_operation.action_info.platform_properties);
 
                 let queued_operations = active_operations.entry(properties).or_default();
-                queued_operations.insert(redis_operation.operation_id.into_string(), cpu_count);
+                queued_operations.insert(
+                    redis_operation.operation_id.into_string(),
+                    TrackedOperation { cpu_count, running },
+                );
             }
         }
         if data.cursor == 0 {
@@ -400,10 +422,16 @@ async fn get_operation(
 }
 
 fn count_queue(operations: &QueuedOperations) -> QueueInfo {
-    QueueInfo {
-        size: operations.values().sum(),
-        max_cpu: operations.values().copied().max().unwrap_or(0),
+    let mut info = QueueInfo::default();
+    for operation in operations.values() {
+        if operation.running {
+            info.running += operation.cpu_count;
+        } else {
+            info.size += operation.cpu_count;
+            info.max_cpu = info.max_cpu.max(operation.cpu_count);
+        }
     }
+    info
 }
 
 fn operation_manager(
@@ -464,7 +492,7 @@ fn operation_manager(
                         let new_active_operations = list_operations(&redis_client, &group_by, &index_name).await;
                         for (properties, queued) in &new_active_operations {
                             let queue_info = count_queue(queued);
-                            tracing::info!(queue=queue_info.size, properties=?properties, "Refreshed queue");
+                            tracing::info!(queue=queue_info.size, running=queue_info.running, properties=?properties, "Refreshed queue");
                             if active_operations.get(properties).is_none_or(|previously_queued: &QueuedOperations| count_queue(previously_queued) != queue_info) && tx.send((properties.clone(), queue_info)).await.is_err() {
                                 return;
                             }
@@ -492,8 +520,14 @@ fn operation_manager(
                         let queued_operations = entry.get_mut();
                         let original_info = count_queue(queued_operations);
                         match operation.state {
-                            OperationState::Queued => {
-                                queued_operations.insert(operation.operation_id, operation.cpu_count);
+                            OperationState::Queued | OperationState::Running => {
+                                queued_operations.insert(
+                                    operation.operation_id,
+                                    TrackedOperation {
+                                        cpu_count: operation.cpu_count,
+                                        running: matches!(operation.state, OperationState::Running),
+                                    },
+                                );
                             }
                             _ => {
                                 queued_operations.remove(&operation.operation_id);

@@ -39,6 +39,14 @@ struct Config {
     memory_to_cpu: NonZeroU64,
     /// The number of CPUs to allocate to a standard worker.
     worker_cpu: NonZeroU64,
+    /// How long to wait, once a worker is no longer needed, before removing it.
+    /// This keeps workers (and their warm caches) over the lulls in a build.
+    #[serde(default = "default_scale_down_delay_seconds")]
+    scale_down_delay_seconds: u64,
+}
+
+fn default_scale_down_delay_seconds() -> u64 {
+    SCALE_DEBOUNCE.as_secs()
 }
 
 const DOCKER_IMAGE_PREFIX: &str = "docker://";
@@ -47,7 +55,7 @@ const CONTAINER_PROPERTY_ENVIRONMENT_NAME: &str = "PP_CONTAINER_IMAGE";
 const CPU_ENVIRONMENT_NAME: &str = "PP_CPU";
 // Keep a base worker laying around for up to two days before getting rid of it.
 const BASE_WORKER_AGE: Duration = Duration::from_secs(60 * 60 * 24 * 2);
-// Keep a worker for this long to de-bounce queue going up and down.
+// The default time to keep a worker for to de-bounce queue going up and down.
 const SCALE_DEBOUNCE: Duration = Duration::from_secs(90);
 
 type WorkerName = String;
@@ -108,7 +116,7 @@ impl PropertyWorkers {
     }
 
     fn update_queue(&mut self, queue_info: action_info::QueueInfo) {
-        if self.queue_info.size != 0 || queue_info.size != 0 {
+        if self.queue_info.demand() != 0 || queue_info.demand() != 0 {
             self.last_queue_update = Instant::now();
         }
         self.queue_info = queue_info;
@@ -156,8 +164,15 @@ impl PropertyWorkers {
     fn scale_down_to(
         &mut self,
         workers: action_info::OperationCount,
+        debounce: Duration,
     ) -> Vec<(WorkerName, WorkerInfo)> {
         if self.workers_count() <= workers {
+            // Nothing to remove, so cancel any removal that was planned.
+            for (name, info) in self.workers.iter_mut() {
+                if info.death_time.take().is_some() {
+                    tracing::info!("Now going to keep {name}");
+                }
+            }
             return Vec::new();
         }
         let to_remove = self.workers_count() - workers;
@@ -187,8 +202,8 @@ impl PropertyWorkers {
         // De-bounce scaling.
         for name in death_names {
             if let Some(info) = self.workers.get_mut(&name) {
-                tracing::info!("Planning to scale down {name} in {SCALE_DEBOUNCE:?}");
-                info.death_time = Some(now + SCALE_DEBOUNCE);
+                tracing::info!("Planning to scale down {name} in {debounce:?}");
+                info.death_time = Some(now + debounce);
             }
         }
         for name in keep_names {
@@ -212,18 +227,21 @@ struct ScaleInfo {
     queue_per_cpu: action_info::OperationCount,
     base_worker_cpu: action_info::OperationCount,
     worker_cpu: action_info::OperationCount,
+    scale_down_delay: Duration,
 }
 
 impl ScaleInfo {
     fn required_workers(&self, queue_info: action_info::QueueInfo) -> action_info::OperationCount {
+        // Count the running operations as well as the waiting ones, otherwise
+        // the number of workers shrinks as soon as they have taken the work.
+        let demand = queue_info.demand();
         let base_queue = self.queue_per_cpu * self.base_worker_cpu;
-        let required_workers =
-            if queue_info.size > base_queue || queue_info.max_cpu > self.base_worker_cpu {
-                let queue_per_pod = self.queue_per_cpu * self.worker_cpu;
-                std::cmp::max(1, queue_info.size / queue_per_pod)
-            } else {
-                0
-            };
+        let required_workers = if demand > base_queue || queue_info.max_cpu > self.base_worker_cpu {
+            let queue_per_pod = self.queue_per_cpu * self.worker_cpu;
+            std::cmp::max(1, demand.div_ceil(queue_per_pod))
+        } else {
+            0
+        };
         std::cmp::min(required_workers, self.max_pods)
     }
 }
@@ -349,6 +367,7 @@ impl WorkerManager {
             queue_per_cpu: config.queue_per_cpu.get(),
             base_worker_cpu: config.base_worker_cpu,
             worker_cpu: config.worker_cpu.get(),
+            scale_down_delay: Duration::from_secs(config.scale_down_delay_seconds),
         };
         // Read pods in the configured namespace into the typed interface from k8s-openapi
         let pods: Api<Pod> = Api::namespaced(kube_client.clone(), &namespace);
@@ -566,10 +585,15 @@ impl WorkerManager {
                 tracing::error!(err=?err, "There was an error deleting a container");
             }
 
-            let required_workers = self
-                .scale_info
-                .required_workers(property_workers.get_queue_info());
-            for (worker_name, worker_info) in property_workers.scale_down_to(required_workers) {
+            let queue_info = property_workers.get_queue_info();
+            let mut required_workers = self.scale_info.required_workers(queue_info);
+            if queue_info.size > 0 {
+                // Never give up workers while work is waiting for one.
+                required_workers = required_workers.max(property_workers.workers_count());
+            }
+            for (worker_name, worker_info) in
+                property_workers.scale_down_to(required_workers, self.scale_info.scale_down_delay)
+            {
                 // Try to delete the worker.
                 tracing::info!(
                     queue = property_workers.get_queue_info().size,
@@ -717,4 +741,112 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Exiting monitor");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scale_info() -> ScaleInfo {
+        ScaleInfo {
+            max_pods: 64,
+            queue_per_cpu: 1,
+            base_worker_cpu: 2,
+            worker_cpu: 16,
+            scale_down_delay: Duration::from_secs(90),
+        }
+    }
+
+    fn queue(size: u64, running: u64, max_cpu: u64) -> action_info::QueueInfo {
+        action_info::QueueInfo {
+            size,
+            running,
+            max_cpu,
+        }
+    }
+
+    #[test]
+    fn running_work_keeps_workers() {
+        let info = scale_info();
+        assert_eq!(info.required_workers(queue(0, 0, 0)), 0);
+        assert_eq!(info.required_workers(queue(0, 1, 0)), 0);
+        assert_eq!(info.required_workers(queue(0, 160, 0)), 10);
+        assert_eq!(info.required_workers(queue(160, 160, 1)), 20);
+        assert_eq!(info.required_workers(queue(0, 161, 0)), 11);
+    }
+
+    #[test]
+    fn workers_are_capped() {
+        assert_eq!(scale_info().required_workers(queue(5000, 500, 1)), 64);
+    }
+
+    #[test]
+    fn large_action_needs_a_worker() {
+        assert_eq!(scale_info().required_workers(queue(1, 0, 3)), 1);
+    }
+
+    fn workers(count: usize) -> PropertyWorkers {
+        let mut property_workers = PropertyWorkers::new();
+        for index in 0..count {
+            property_workers.add_worker(format!("worker-{index}"));
+        }
+        property_workers
+    }
+
+    #[test]
+    fn scale_down_waits_for_the_delay() {
+        let mut property_workers = workers(4);
+        assert!(
+            property_workers
+                .scale_down_to(2, Duration::from_secs(90))
+                .is_empty()
+        );
+        assert_eq!(property_workers.workers_count(), 4);
+        assert_eq!(
+            property_workers
+                .workers
+                .values()
+                .filter(|info| info.death_time.is_some())
+                .count(),
+            2
+        );
+        // Once the delay has passed they go.
+        let past = Instant::now() - Duration::from_secs(1);
+        for info in property_workers.workers.values_mut() {
+            if info.death_time.is_some() {
+                info.death_time = Some(past);
+            }
+        }
+        assert_eq!(
+            property_workers
+                .scale_down_to(2, Duration::from_secs(90))
+                .len(),
+            2
+        );
+        assert_eq!(property_workers.workers_count(), 2);
+    }
+
+    #[test]
+    fn planned_removal_is_cancelled_when_work_returns() {
+        let mut property_workers = workers(3);
+        property_workers.scale_down_to(1, Duration::from_secs(90));
+        assert!(
+            property_workers
+                .workers
+                .values()
+                .any(|info| info.death_time.is_some())
+        );
+        // Demand is back, so nothing should still be marked for removal.
+        assert!(
+            property_workers
+                .scale_down_to(3, Duration::from_secs(90))
+                .is_empty()
+        );
+        assert!(
+            property_workers
+                .workers
+                .values()
+                .all(|info| info.death_time.is_none())
+        );
+    }
 }
