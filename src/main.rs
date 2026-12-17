@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::num::NonZeroU64;
@@ -10,6 +10,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use k8s_openapi::api::core::v1::{EnvVar, Pod};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{Api, ListParams, PostParams};
+use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::Event;
 use kube::{Client, ResourceExt};
 use notify::{RecursiveMode, Watcher};
@@ -43,6 +44,19 @@ struct Config {
     /// This keeps workers (and their warm caches) over the lulls in a build.
     #[serde(default = "default_scale_down_delay_seconds")]
     scale_down_delay_seconds: u64,
+    /// When scaling down, this many of the workers being removed (the oldest,
+    /// which have the warmest caches) are kept for `warm_reserve_delay_seconds`
+    /// instead of `scale_down_delay_seconds`.  The bulk of an idle pool then
+    /// goes quickly, while a few stay for the next build.  0 turns this off.
+    #[serde(default)]
+    warm_reserve_workers: u64,
+    /// How long the warm reserve is kept, defaulting to the normal delay.
+    #[serde(default = "default_warm_reserve_delay_seconds")]
+    warm_reserve_delay_seconds: Option<u64>,
+}
+
+fn default_warm_reserve_delay_seconds() -> Option<u64> {
+    None
 }
 
 fn default_scale_down_delay_seconds() -> u64 {
@@ -64,6 +78,17 @@ type WorkerName = String;
 struct WorkerInfo {
     start_time: Instant,
     death_time: Option<Instant>,
+}
+
+/// How long workers that are no longer needed are kept for.
+#[derive(Clone, Copy)]
+struct ScaleDownPolicy {
+    /// The time most workers are kept for.
+    delay: Duration,
+    /// The number of the oldest workers being removed that are kept longer.
+    reserve: u64,
+    /// The time the reserve is kept for.
+    reserve_delay: Duration,
 }
 
 #[derive(Debug)]
@@ -164,7 +189,7 @@ impl PropertyWorkers {
     fn scale_down_to(
         &mut self,
         workers: action_info::OperationCount,
-        debounce: Duration,
+        policy: ScaleDownPolicy,
     ) -> Vec<(WorkerName, WorkerInfo)> {
         if self.workers_count() <= workers {
             // Nothing to remove, so cancel any removal that was planned.
@@ -184,6 +209,21 @@ impl PropertyWorkers {
             .filter_map(|(name, info)| info.death_time.is_some().then_some((*name).clone()))
             .collect();
         all_workers.truncate(to_remove as usize);
+        // The oldest of the workers being removed have the warmest caches, so
+        // they are the ones kept longest.
+        let reserve_from = all_workers.len().saturating_sub(policy.reserve as usize);
+        let delays: HashMap<WorkerName, Duration> = all_workers
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _info))| {
+                let delay = if index >= reserve_from {
+                    policy.reserve_delay
+                } else {
+                    policy.delay
+                };
+                ((*name).clone(), delay)
+            })
+            .collect();
         let now: Instant = Instant::now();
         let (to_add_death_time, workers_to_remove): (Vec<_>, Vec<_>) = all_workers
             .into_iter()
@@ -202,8 +242,9 @@ impl PropertyWorkers {
         // De-bounce scaling.
         for name in death_names {
             if let Some(info) = self.workers.get_mut(&name) {
-                tracing::info!("Planning to scale down {name} in {debounce:?}");
-                info.death_time = Some(now + debounce);
+                let delay = delays.get(&name).copied().unwrap_or(policy.delay);
+                tracing::info!("Planning to scale down {name} in {delay:?}");
+                info.death_time = Some(now + delay);
             }
         }
         for name in keep_names {
@@ -213,6 +254,17 @@ impl PropertyWorkers {
             }
         }
         removed_workers
+    }
+
+    /// Forget workers which a full listing of the pods did not include, when
+    /// they were created before the listing started (so they cannot have been
+    /// missed by it).  This catches deletions that happened while the pod
+    /// watch was disconnected.
+    fn retain_listed(&mut self, listed: &HashSet<String>, listing_started: Instant) -> usize {
+        let before = self.workers.len();
+        self.workers
+            .retain(|name, info| listed.contains(name) || info.start_time >= listing_started);
+        before - self.workers.len()
     }
 
     fn get_queue_info(&self) -> action_info::QueueInfo {
@@ -228,9 +280,19 @@ struct ScaleInfo {
     base_worker_cpu: action_info::OperationCount,
     worker_cpu: action_info::OperationCount,
     scale_down_delay: Duration,
+    warm_reserve: u64,
+    warm_reserve_delay: Duration,
 }
 
 impl ScaleInfo {
+    fn scale_down_policy(&self) -> ScaleDownPolicy {
+        ScaleDownPolicy {
+            delay: self.scale_down_delay,
+            reserve: self.warm_reserve,
+            reserve_delay: self.warm_reserve_delay.max(self.scale_down_delay),
+        }
+    }
+
     fn required_workers(&self, queue_info: action_info::QueueInfo) -> action_info::OperationCount {
         // Count the running operations as well as the waiting ones, otherwise
         // the number of workers shrinks as soon as they have taken the work.
@@ -352,6 +414,9 @@ struct WorkerManager {
     memory_to_cpu: action_info::OperationCount,
     worker_cpu: action_info::OperationCount,
     base_worker_cpu: action_info::OperationCount,
+    /// The pods seen so far in the listing the pod watch is in the middle of,
+    /// along with when it started.
+    listing: Option<(HashSet<String>, Instant)>,
 }
 
 impl WorkerManager {
@@ -368,6 +433,12 @@ impl WorkerManager {
             base_worker_cpu: config.base_worker_cpu,
             worker_cpu: config.worker_cpu.get(),
             scale_down_delay: Duration::from_secs(config.scale_down_delay_seconds),
+            warm_reserve: config.warm_reserve_workers,
+            warm_reserve_delay: Duration::from_secs(
+                config
+                    .warm_reserve_delay_seconds
+                    .unwrap_or(config.scale_down_delay_seconds),
+            ),
         };
         // Read pods in the configured namespace into the typed interface from k8s-openapi
         let pods: Api<Pod> = Api::namespaced(kube_client.clone(), &namespace);
@@ -380,7 +451,8 @@ impl WorkerManager {
         )
         .await?;
 
-        let watcher = Box::pin(kube::runtime::watcher(pods.clone(), Default::default()));
+        let watcher =
+            Box::pin(kube::runtime::watcher(pods.clone(), Default::default()).default_backoff());
 
         let workers = enumerate_existing_workers(&pods, config.base_worker_cpu).await;
 
@@ -395,6 +467,7 @@ impl WorkerManager {
             memory_to_cpu: config.memory_to_cpu.get(),
             worker_cpu: config.worker_cpu.get(),
             base_worker_cpu: config.base_worker_cpu,
+            listing: None,
         })
     }
 
@@ -591,8 +664,8 @@ impl WorkerManager {
                 // Never give up workers while work is waiting for one.
                 required_workers = required_workers.max(property_workers.workers_count());
             }
-            for (worker_name, worker_info) in
-                property_workers.scale_down_to(required_workers, self.scale_info.scale_down_delay)
+            for (worker_name, worker_info) in property_workers
+                .scale_down_to(required_workers, self.scale_info.scale_down_policy())
             {
                 // Try to delete the worker.
                 tracing::info!(
@@ -613,6 +686,35 @@ impl WorkerManager {
             }
         }
         schedule_scale_down
+    }
+
+    fn start_pod_listing(&mut self) {
+        self.listing = Some((HashSet::new(), Instant::now()));
+    }
+
+    fn note_listed_pod(&mut self, pod: &Pod) {
+        if let Some((listed, _started)) = &mut self.listing {
+            listed.insert(pod.name_any());
+        }
+    }
+
+    /// A complete listing of the pods has been received, so drop any worker
+    /// that was deleted while the watch was down and replace it if needed.
+    async fn finish_pod_listing(&mut self) {
+        let Some((listed, started)) = self.listing.take() else {
+            return;
+        };
+        let mut changed = Vec::new();
+        for (properties, property_workers) in self.workers.iter_mut() {
+            let lost = property_workers.retain_listed(&listed, started);
+            if lost > 0 {
+                tracing::info!(lost, "Workers disappeared while the pod watch was down");
+                changed.push((properties.clone(), property_workers.get_queue_info()));
+            }
+        }
+        for (properties, queue_info) in changed {
+            self.maybe_scale_up(properties, queue_info).await;
+        }
     }
 
     async fn handle_pod_notification(&mut self, pod: Pod) {
@@ -714,15 +816,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!("Configuration reload complete");
             }
             maybe_pod_change = manager.watcher.next() => {
-                let Some(Ok(change)) = maybe_pod_change else {
-                    tracing::error!("Error watching for pod changes");
-                    break;
-                };
-                match change {
-                    kube::runtime::watcher::Event::InitApply(pod) | kube::runtime::watcher::Event::Apply(pod) | kube::runtime::watcher::Event::Delete(pod) => {
-                        manager.handle_pod_notification(pod).await;
+                match maybe_pod_change {
+                    None => {
+                        tracing::error!("Pod watcher ended");
+                        break;
                     }
-                    kube::runtime::watcher::Event::Init | kube::runtime::watcher::Event::InitDone => (),
+                    Some(Err(err)) => {
+                        // The watcher reconnects (with a back-off) and lists
+                        // the pods again, so carry on.
+                        tracing::warn!(err = ?err, "Error watching for pod changes, retrying");
+                    }
+                    Some(Ok(change)) => match change {
+                        Event::Init => manager.start_pod_listing(),
+                        Event::InitApply(pod) => {
+                            manager.note_listed_pod(&pod);
+                            manager.handle_pod_notification(pod).await;
+                        }
+                        Event::Apply(pod) | Event::Delete(pod) => {
+                            manager.handle_pod_notification(pod).await;
+                        }
+                        Event::InitDone => manager.finish_pod_listing().await,
+                    },
                 }
             }
             worker_queue = manager.operations_change.recv() => {
@@ -754,6 +868,8 @@ mod tests {
             base_worker_cpu: 2,
             worker_cpu: 16,
             scale_down_delay: Duration::from_secs(90),
+            warm_reserve: 0,
+            warm_reserve_delay: Duration::from_secs(90),
         }
     }
 
@@ -785,6 +901,14 @@ mod tests {
         assert_eq!(scale_info().required_workers(queue(1, 0, 3)), 1);
     }
 
+    fn policy(delay: u64, reserve: u64, reserve_delay: u64) -> ScaleDownPolicy {
+        ScaleDownPolicy {
+            delay: Duration::from_secs(delay),
+            reserve,
+            reserve_delay: Duration::from_secs(reserve_delay),
+        }
+    }
+
     fn workers(count: usize) -> PropertyWorkers {
         let mut property_workers = PropertyWorkers::new();
         for index in 0..count {
@@ -798,7 +922,7 @@ mod tests {
         let mut property_workers = workers(4);
         assert!(
             property_workers
-                .scale_down_to(2, Duration::from_secs(90))
+                .scale_down_to(2, policy(90, 0, 90))
                 .is_empty()
         );
         assert_eq!(property_workers.workers_count(), 4);
@@ -818,9 +942,7 @@ mod tests {
             }
         }
         assert_eq!(
-            property_workers
-                .scale_down_to(2, Duration::from_secs(90))
-                .len(),
+            property_workers.scale_down_to(2, policy(90, 0, 90)).len(),
             2
         );
         assert_eq!(property_workers.workers_count(), 2);
@@ -829,7 +951,7 @@ mod tests {
     #[test]
     fn planned_removal_is_cancelled_when_work_returns() {
         let mut property_workers = workers(3);
-        property_workers.scale_down_to(1, Duration::from_secs(90));
+        property_workers.scale_down_to(1, policy(90, 0, 90));
         assert!(
             property_workers
                 .workers
@@ -839,7 +961,7 @@ mod tests {
         // Demand is back, so nothing should still be marked for removal.
         assert!(
             property_workers
-                .scale_down_to(3, Duration::from_secs(90))
+                .scale_down_to(3, policy(90, 0, 90))
                 .is_empty()
         );
         assert!(
@@ -848,5 +970,64 @@ mod tests {
                 .values()
                 .all(|info| info.death_time.is_none())
         );
+    }
+
+    #[test]
+    fn warm_reserve_keeps_the_oldest_longest() {
+        let mut property_workers = PropertyWorkers::new();
+        let base = Instant::now();
+        for index in 0..5u64 {
+            // Worker 0 is the oldest.
+            property_workers.add_worker_with_time(
+                format!("worker-{index}"),
+                base + Duration::from_millis(index),
+            );
+        }
+        // Remove all five, but keep the two oldest for longer.
+        assert!(
+            property_workers
+                .scale_down_to(0, policy(60, 2, 600))
+                .is_empty()
+        );
+        let now = Instant::now();
+        let remaining = |name: &str| {
+            property_workers.workers[name]
+                .death_time
+                .unwrap()
+                .saturating_duration_since(now)
+        };
+        for name in ["worker-2", "worker-3", "worker-4"] {
+            assert!(remaining(name) <= Duration::from_secs(60), "{name}");
+        }
+        for name in ["worker-0", "worker-1"] {
+            assert!(remaining(name) > Duration::from_secs(300), "{name}");
+        }
+    }
+
+    #[test]
+    fn reserve_is_limited_to_what_is_being_removed() {
+        let mut property_workers = workers(3);
+        // Only one is surplus, and it is in the reserve.
+        property_workers.scale_down_to(2, policy(60, 4, 600));
+        let planned: Vec<_> = property_workers
+            .workers
+            .values()
+            .filter_map(|info| info.death_time)
+            .collect();
+        assert_eq!(planned.len(), 1);
+        assert!(planned[0].saturating_duration_since(Instant::now()) > Duration::from_secs(300));
+    }
+
+    #[test]
+    fn listing_drops_workers_that_vanished() {
+        let mut property_workers = workers(3);
+        let started = Instant::now();
+        // A worker made after the listing began cannot have been missed by it.
+        property_workers.add_worker("worker-new".to_string());
+        let listed: HashSet<String> = ["worker-0".to_string()].into();
+        assert_eq!(property_workers.retain_listed(&listed, started), 2);
+        assert!(property_workers.workers.contains_key("worker-0"));
+        assert!(property_workers.workers.contains_key("worker-new"));
+        assert_eq!(property_workers.workers_count(), 2);
     }
 }
