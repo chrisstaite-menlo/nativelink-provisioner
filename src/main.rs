@@ -209,14 +209,22 @@ impl PropertyWorkers {
             .filter_map(|(name, info)| info.death_time.is_some().then_some((*name).clone()))
             .collect();
         all_workers.truncate(to_remove as usize);
-        // The oldest of the workers being removed have the warmest caches, so
-        // they are the ones kept longest.
-        let reserve_from = all_workers.len().saturating_sub(policy.reserve as usize);
+        // The oldest workers in the pool have the warmest caches, so they are
+        // the ones kept longest.  This is judged over the whole pool, not just
+        // the workers being removed now: as demand falls only one or two
+        // workers become surplus at a time, and each of those must not count
+        // as being in the reserve.
+        let mut by_age: Vec<_> = self.workers.iter().collect();
+        by_age.sort_by_key(|(_name, info)| info.start_time);
+        let reserve_names: HashSet<WorkerName> = by_age
+            .into_iter()
+            .take(policy.reserve as usize)
+            .map(|(name, _info)| name.clone())
+            .collect();
         let delays: HashMap<WorkerName, Duration> = all_workers
             .iter()
-            .enumerate()
-            .map(|(index, (name, _info))| {
-                let delay = if index >= reserve_from {
+            .map(|(name, _info)| {
+                let delay = if reserve_names.contains(*name) {
                     policy.reserve_delay
                 } else {
                     policy.delay
@@ -1005,9 +1013,34 @@ mod tests {
     }
 
     #[test]
-    fn reserve_is_limited_to_what_is_being_removed() {
+    fn gradual_surplus_does_not_all_join_the_reserve() {
+        let mut property_workers = PropertyWorkers::new();
+        let base = Instant::now();
+        for index in 0..10u64 {
+            property_workers.add_worker_with_time(
+                format!("worker-{index}"),
+                base + Duration::from_millis(index),
+            );
+        }
+        // Demand falls one worker at a time, as it does while a build ends.
+        for target in (0..10).rev() {
+            property_workers.scale_down_to(target, policy(60, 4, 600));
+        }
+        let long = property_workers
+            .workers
+            .values()
+            .filter(|info| {
+                info.death_time.is_some_and(|time| {
+                    time.saturating_duration_since(Instant::now()) > Duration::from_secs(300)
+                })
+            })
+            .count();
+        assert_eq!(long, 4);
+    }
+
+    #[test]
+    fn a_pool_smaller_than_the_reserve_is_all_reserve() {
         let mut property_workers = workers(3);
-        // Only one is surplus, and it is in the reserve.
         property_workers.scale_down_to(2, policy(60, 4, 600));
         let planned: Vec<_> = property_workers
             .workers
