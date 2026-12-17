@@ -794,7 +794,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Wait for there to be a queue or an idle worker.
     tracing::info!("Monitoring queue to scale workers");
     let mut manager = WorkerManager::new(kube_client.clone(), config, pod_spec, namespace).await?;
-    let mut scale_down_retry = None;
+    // Check for surplus workers straight away: with no queue activity nothing
+    // else would, so workers left over from before a restart would never go.
+    let mut scale_down_retry = Some(Duration::from_secs(1));
     loop {
         tokio::select! {
             maybe_changed_config = config_changed.recv() => {
@@ -808,7 +810,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(new_config) => {
                             let namespace = new_config.namespace.as_ref().unwrap_or(&manager.namespace).clone();
                             match WorkerManager::new(kube_client.clone(), new_config, manager.pod_spec.clone(), namespace).await {
-                                 Ok(new_manager) => manager = new_manager,
+                                 Ok(new_manager) => {
+                                     manager = new_manager;
+                                     scale_down_retry = Some(Duration::from_secs(1));
+                                 }
                                  Err(err) => tracing::error!(err=?err, "New configuration error"),
                             }
                         }
